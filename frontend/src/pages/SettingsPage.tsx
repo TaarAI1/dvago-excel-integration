@@ -399,8 +399,8 @@ export default function SettingsPage() {
                     label="Protocol"
                     onChange={(e) => set('ftp_protocol', e.target.value)}
                   >
-                    <MenuItem value="ftp">FTP (Plain FTP — port 21)</MenuItem>
-                    <MenuItem value="sftp">SFTP (SSH — port 22)</MenuItem>
+                    <MenuItem value="ftp">FTP</MenuItem>
+                    <MenuItem value="sftp">SFTP</MenuItem>
                   </Select>
                 </FormControl>
               </Grid>
