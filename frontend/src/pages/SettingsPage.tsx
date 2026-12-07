@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import {
   Box, Typography, Tabs, Tab, TextField, Button, Alert,
   CircularProgress, InputAdornment, IconButton, Grid, Divider, Collapse,
+  Select, MenuItem, FormControl, InputLabel,
 } from '@mui/material'
 import VisibilityIcon from '@mui/icons-material/Visibility'
 import VisibilityOffIcon from '@mui/icons-material/VisibilityOff'
@@ -307,7 +308,7 @@ export default function SettingsPage() {
   }
 
   const testFtp = async () => {
-    try { const r = await apiClient.post('/api/settings/test/ftp', { host: g('ftp_host'), port: parseInt(g('ftp_port') || '21'), user: g('ftp_user'), password: g('ftp_password') }); setFtpResult(r.data) }
+    try { const r = await apiClient.post('/api/settings/test/ftp', { host: g('ftp_host'), port: parseInt(g('ftp_port') || '21'), user: g('ftp_user'), password: g('ftp_password'), protocol: g('ftp_protocol') || 'ftp' }); setFtpResult(r.data) }
     catch { setFtpResult({ ok: false, error: 'Request failed' }) }
   }
   const testOracle = async () => {
@@ -390,6 +391,19 @@ export default function SettingsPage() {
 
           <TabPanel value={tab} index={0}>
             <Grid container spacing={2}>
+              <Grid size={{ xs: 12, sm: 4 }}>
+                <FormControl size="small" fullWidth>
+                  <InputLabel>Protocol</InputLabel>
+                  <Select
+                    value={g('ftp_protocol') || 'ftp'}
+                    label="Protocol"
+                    onChange={(e) => set('ftp_protocol', e.target.value)}
+                  >
+                    <MenuItem value="ftp">FTP (Plain FTP — port 21)</MenuItem>
+                    <MenuItem value="sftp">SFTP (SSH — port 22)</MenuItem>
+                  </Select>
+                </FormControl>
+              </Grid>
               <Grid size={{ xs: 12, sm: 8 }}>{F('ftp_host', 'FTP Host')}</Grid>
               <Grid size={{ xs: 12, sm: 4 }}>{F('ftp_port', 'Port')}</Grid>
               <Grid size={{ xs: 12, sm: 6 }}>{F('ftp_user', 'Username')}</Grid>

@@ -17,7 +17,18 @@ logger = logging.getLogger(__name__)
 _IM_EXTS = (".xlsx", ".csv")
 
 
-async def _poll_item_master(host: str, port: int, user: str, password: str) -> tuple[int, int]:
+async def _log_ftp_error(activity_type: str, detail: str, duration_ms: float = 0) -> None:
+    """Write a failed ftp_poll entry to the Activity Log so errors are visible in the UI."""
+    async with get_session() as session:
+        async with session.begin():
+            await write_log(
+                session, activity_type=activity_type, status="failed",
+                details=detail, duration_ms=duration_ms, metadata={},
+            )
+
+
+async def _poll_item_master(host: str, port: int, user: str, password: str,
+                            protocol: str) -> tuple[int, int]:
     """
     Poll the Item Master import path and process every .xlsx and .csv file found.
 
@@ -34,9 +45,11 @@ async def _poll_item_master(host: str, port: int, user: str, password: str) -> t
     processed_path = import_path.rstrip("/") + "/processed"
 
     try:
-        all_files = list_all_files(host, port, user, password, import_path)
+        all_files = list_all_files(host, port, user, password, import_path, protocol)
     except Exception as exc:
-        logger.error(f"[Item Master] FTP listing failed for path '{import_path}': {exc}")
+        msg = f"[Item Master] {protocol.upper()} listing failed for path '{import_path}': {exc}"
+        logger.error(msg)
+        await _log_ftp_error("item_master", msg)
         return 0, 0
 
     # Keep only supported extensions; exclude anything inside a processed sub-folder
@@ -57,9 +70,11 @@ async def _poll_item_master(host: str, port: int, user: str, password: str) -> t
         file_start = time.monotonic()
 
         try:
-            file_bytes = download_excel_file(filename, host, port, user, password, import_path)
+            file_bytes = download_excel_file(filename, host, port, user, password, import_path, protocol)
         except Exception as exc:
-            logger.error(f"[Item Master] Download failed for {filename}: {exc}")
+            msg = f"[Item Master] Download failed for {filename}: {exc}"
+            logger.error(msg)
+            await _log_ftp_error("item_master", msg)
             continue
 
         try:
@@ -100,14 +115,15 @@ async def _poll_item_master(host: str, port: int, user: str, password: str) -> t
                 )
 
         try:
-            move_ftp_file_to_processed(filename, import_path, processed_path, host, port, user, password)
+            move_ftp_file_to_processed(filename, import_path, processed_path, host, port, user, password, protocol)
         except Exception as exc:
             logger.warning(f"[Item Master] Could not move {filename} to processed: {exc}")
 
     return files_processed, im_processed
 
 
-async def _poll_qty_adjustment(host: str, port: int, user: str, password: str) -> tuple[int, int]:
+async def _poll_qty_adjustment(host: str, port: int, user: str, password: str,
+                               protocol: str) -> tuple[int, int]:
     """
     Poll the Qty Adjustment import path and process every .csv file found.
     Returns (files_processed_count, docs_processed_count).
@@ -116,9 +132,11 @@ async def _poll_qty_adjustment(host: str, port: int, user: str, password: str) -
     processed_path = import_path.rstrip("/") + "/processed"
 
     try:
-        all_files = list_all_files(host, port, user, password, import_path)
+        all_files = list_all_files(host, port, user, password, import_path, protocol)
     except Exception as exc:
-        logger.error(f"[QtyAdj] FTP listing failed for path '{import_path}': {exc}")
+        msg = f"[QtyAdj] {protocol.upper()} listing failed for path '{import_path}': {exc}"
+        logger.error(msg)
+        await _log_ftp_error("qty_adjustment", msg)
         return 0, 0
 
     all_files = [
@@ -140,9 +158,11 @@ async def _poll_qty_adjustment(host: str, port: int, user: str, password: str) -
         summary = ""
 
         try:
-            file_bytes = download_excel_file(filename, host, port, user, password, import_path)
+            file_bytes = download_excel_file(filename, host, port, user, password, import_path, protocol)
         except Exception as exc:
-            logger.error(f"[QtyAdj] Download failed for {filename}: {exc}")
+            msg = f"[QtyAdj] Download failed for {filename}: {exc}"
+            logger.error(msg)
+            await _log_ftp_error("qty_adjustment", msg)
             continue
 
         try:
@@ -176,14 +196,15 @@ async def _poll_qty_adjustment(host: str, port: int, user: str, password: str) -
                 )
 
         try:
-            move_ftp_file_to_processed(filename, import_path, processed_path, host, port, user, password)
+            move_ftp_file_to_processed(filename, import_path, processed_path, host, port, user, password, protocol)
         except Exception as exc:
             logger.warning(f"[QtyAdj] Could not move {filename} to processed: {exc}")
 
     return files_processed, docs_processed
 
 
-async def _poll_price_adjustment(host: str, port: int, user: str, password: str) -> tuple[int, int]:
+async def _poll_price_adjustment(host: str, port: int, user: str, password: str,
+                                 protocol: str) -> tuple[int, int]:
     """
     Poll the Price Adjustment import path and process every .csv file found.
     Returns (files_processed_count, docs_processed_count).
@@ -192,9 +213,11 @@ async def _poll_price_adjustment(host: str, port: int, user: str, password: str)
     processed_path = import_path.rstrip("/") + "/processed"
 
     try:
-        all_files = list_all_files(host, port, user, password, import_path)
+        all_files = list_all_files(host, port, user, password, import_path, protocol)
     except Exception as exc:
-        logger.error(f"[PriceAdj] FTP listing failed for path '{import_path}': {exc}")
+        msg = f"[PriceAdj] {protocol.upper()} listing failed for path '{import_path}': {exc}"
+        logger.error(msg)
+        await _log_ftp_error("price_adjustment", msg)
         return 0, 0
 
     all_files = [
@@ -216,9 +239,11 @@ async def _poll_price_adjustment(host: str, port: int, user: str, password: str)
         summary = ""
 
         try:
-            file_bytes = download_excel_file(filename, host, port, user, password, import_path)
+            file_bytes = download_excel_file(filename, host, port, user, password, import_path, protocol)
         except Exception as exc:
-            logger.error(f"[PriceAdj] Download failed for {filename}: {exc}")
+            msg = f"[PriceAdj] Download failed for {filename}: {exc}"
+            logger.error(msg)
+            await _log_ftp_error("price_adjustment", msg)
             continue
 
         try:
@@ -252,14 +277,15 @@ async def _poll_price_adjustment(host: str, port: int, user: str, password: str)
                 )
 
         try:
-            move_ftp_file_to_processed(filename, import_path, processed_path, host, port, user, password)
+            move_ftp_file_to_processed(filename, import_path, processed_path, host, port, user, password, protocol)
         except Exception as exc:
             logger.warning(f"[PriceAdj] Could not move {filename} to processed: {exc}")
 
     return files_processed, docs_processed
 
 
-async def _poll_grn(host: str, port: int, user: str, password: str) -> tuple[int, int]:
+async def _poll_grn(host: str, port: int, user: str, password: str,
+                    protocol: str) -> tuple[int, int]:
     """
     Poll the GRN import path and process every .csv file found.
     Returns (files_processed_count, docs_processed_count).
@@ -268,9 +294,11 @@ async def _poll_grn(host: str, port: int, user: str, password: str) -> tuple[int
     processed_path = import_path.rstrip("/") + "/processed"
 
     try:
-        all_files = list_all_files(host, port, user, password, import_path)
+        all_files = list_all_files(host, port, user, password, import_path, protocol)
     except Exception as exc:
-        logger.error(f"[GRN] FTP listing failed for path '{import_path}': {exc}")
+        msg = f"[GRN] {protocol.upper()} listing failed for path '{import_path}': {exc}"
+        logger.error(msg)
+        await _log_ftp_error("grn", msg)
         return 0, 0
 
     all_files = [
@@ -292,9 +320,11 @@ async def _poll_grn(host: str, port: int, user: str, password: str) -> tuple[int
         summary = ""
 
         try:
-            file_bytes = download_excel_file(filename, host, port, user, password, import_path)
+            file_bytes = download_excel_file(filename, host, port, user, password, import_path, protocol)
         except Exception as exc:
-            logger.error(f"[GRN] Download failed for {filename}: {exc}")
+            msg = f"[GRN] Download failed for {filename}: {exc}"
+            logger.error(msg)
+            await _log_ftp_error("grn", msg)
             continue
 
         try:
@@ -328,14 +358,15 @@ async def _poll_grn(host: str, port: int, user: str, password: str) -> tuple[int
                 )
 
         try:
-            move_ftp_file_to_processed(filename, import_path, processed_path, host, port, user, password)
+            move_ftp_file_to_processed(filename, import_path, processed_path, host, port, user, password, protocol)
         except Exception as exc:
             logger.warning(f"[GRN] Could not move {filename} to processed: {exc}")
 
     return files_processed, docs_processed
 
 
-async def _poll_transfer_slip(host: str, port: int, user: str, password: str) -> tuple[int, int]:
+async def _poll_transfer_slip(host: str, port: int, user: str, password: str,
+                              protocol: str) -> tuple[int, int]:
     """
     Poll the Transfer Slip import path and process every .csv file found.
     Returns (files_processed_count, docs_processed_count).
@@ -344,9 +375,11 @@ async def _poll_transfer_slip(host: str, port: int, user: str, password: str) ->
     processed_path = import_path.rstrip("/") + "/processed"
 
     try:
-        all_files = list_all_files(host, port, user, password, import_path)
+        all_files = list_all_files(host, port, user, password, import_path, protocol)
     except Exception as exc:
-        logger.error(f"[TransferSlip] FTP listing failed for path '{import_path}': {exc}")
+        msg = f"[TransferSlip] {protocol.upper()} listing failed for path '{import_path}': {exc}"
+        logger.error(msg)
+        await _log_ftp_error("transfer_slip", msg)
         return 0, 0
 
     all_files = [
@@ -368,9 +401,11 @@ async def _poll_transfer_slip(host: str, port: int, user: str, password: str) ->
         summary = ""
 
         try:
-            file_bytes = download_excel_file(filename, host, port, user, password, import_path)
+            file_bytes = download_excel_file(filename, host, port, user, password, import_path, protocol)
         except Exception as exc:
-            logger.error(f"[TransferSlip] Download failed for {filename}: {exc}")
+            msg = f"[TransferSlip] Download failed for {filename}: {exc}"
+            logger.error(msg)
+            await _log_ftp_error("transfer_slip", msg)
             continue
 
         try:
@@ -404,7 +439,7 @@ async def _poll_transfer_slip(host: str, port: int, user: str, password: str) ->
                 )
 
         try:
-            move_ftp_file_to_processed(filename, import_path, processed_path, host, port, user, password)
+            move_ftp_file_to_processed(filename, import_path, processed_path, host, port, user, password, protocol)
         except Exception as exc:
             logger.warning(f"[TransferSlip] Could not move {filename} to processed: {exc}")
 
@@ -413,7 +448,7 @@ async def _poll_transfer_slip(host: str, port: int, user: str, password: str) ->
 
 async def poll_ftp_and_ingest():
     """
-    APScheduler job: poll all configured FTP import paths for new files.
+    APScheduler job: poll all configured FTP/SFTP import paths for new files.
 
     Routing logic
     ─────────────
@@ -422,6 +457,9 @@ async def poll_ftp_and_ingest():
     • Price Adjustment import path → .csv          → price_adjustment_service
     • GRN import path              → .csv          → grn_service
     • Transfer Slip import path    → .csv          → transfer_slip_service
+
+    Protocol is read from ftp_protocol setting ("ftp" or "sftp").
+    Connection errors are written to the Activity Log so they appear in the UI.
     """
     job_start = time.monotonic()
     logger.info("FTP poll job started.")
@@ -431,6 +469,7 @@ async def poll_ftp_and_ingest():
     port     = int(await get_setting("ftp_port", "21") or "21")
     user     = await get_setting("ftp_user",     "anonymous")
     password = (await get_setting("ftp_password", "")) or ""
+    protocol = (await get_setting("ftp_protocol", "ftp")) or "ftp"
 
     async with get_session() as session:
         async with session.begin():
@@ -443,27 +482,27 @@ async def poll_ftp_and_ingest():
     im_processed  = 0
 
     # ── Poll Item Master import path ─────────────────────────────────────────
-    im_new, im_rows = await _poll_item_master(host, port, user, password)
+    im_new, im_rows = await _poll_item_master(host, port, user, password, protocol)
     new_files    += im_new
     im_processed += im_rows
 
     # ── Poll Qty Adjustment import path ──────────────────────────────────────
-    qa_new, qa_docs = await _poll_qty_adjustment(host, port, user, password)
+    qa_new, qa_docs = await _poll_qty_adjustment(host, port, user, password, protocol)
     new_files    += qa_new
     docs_inserted += qa_docs
 
     # ── Poll Price Adjustment import path ─────────────────────────────────────
-    pa_new, pa_docs = await _poll_price_adjustment(host, port, user, password)
+    pa_new, pa_docs = await _poll_price_adjustment(host, port, user, password, protocol)
     new_files    += pa_new
     docs_inserted += pa_docs
 
     # ── Poll GRN import path ──────────────────────────────────────────────────
-    grn_new, grn_docs = await _poll_grn(host, port, user, password)
+    grn_new, grn_docs = await _poll_grn(host, port, user, password, protocol)
     new_files    += grn_new
     docs_inserted += grn_docs
 
     # ── Poll Transfer Slip import path ────────────────────────────────────────
-    ts_new, ts_docs = await _poll_transfer_slip(host, port, user, password)
+    ts_new, ts_docs = await _poll_transfer_slip(host, port, user, password, protocol)
     new_files    += ts_new
     docs_inserted += ts_docs
 
@@ -481,7 +520,7 @@ async def poll_ftp_and_ingest():
                 session, activity_type="ftp_poll", status="success",
                 details=summary, duration_ms=round(total_duration, 2),
                 metadata={"new_files": new_files, "docs_inserted": docs_inserted,
-                          "im_processed": im_processed},
+                          "im_processed": im_processed, "protocol": protocol},
             )
             await session.merge(
                 SystemConfig(key="last_ftp_poll_success", value=now_pkt().isoformat())

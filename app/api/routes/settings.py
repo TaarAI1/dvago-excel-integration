@@ -20,6 +20,7 @@ class TestConnectionRequest(BaseModel):
     port: int = 21
     user: str = ""
     password: str = ""
+    protocol: str = "ftp"   # FTP / SFTP
     service_name: str = ""  # Oracle only
     base_url: str = ""      # RetailPro only
     api_key: str = ""       # RetailPro only
@@ -96,7 +97,7 @@ async def test_ftp(body: TestConnectionRequest, _: str = Depends(get_current_use
     """Test FTP connection with provided credentials."""
     from app.services.ftp_service import test_ftp_connection
     result = await asyncio.to_thread(
-        test_ftp_connection, body.host, body.port, body.user, body.password
+        test_ftp_connection, body.host, body.port, body.user, body.password, body.protocol
     )
     return result
 

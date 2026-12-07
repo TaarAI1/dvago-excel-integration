@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 # Master definition of every setting: key, category, label, default, is_sensitive
 SETTING_DEFINITIONS = [
     # FTP (shared server, separate paths)
+    ("ftp_protocol",                   "ftp",  "Protocol (ftp / sftp)",           "ftp",       False),
     ("ftp_host",                       "ftp",  "FTP Host",                        "localhost", False),
     ("ftp_port",                       "ftp",  "FTP Port",                        "21",        False),
     ("ftp_user",                       "ftp",  "FTP Username",                    "anonymous", False),
