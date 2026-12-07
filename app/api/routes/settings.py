@@ -83,6 +83,8 @@ async def save_settings(body: SettingsUpdateRequest, _: str = Depends(get_curren
                 digest_hours_3,
                 dup_hours,
             )
+            if not scheduler.running:
+                scheduler.start()
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid scheduler setting: {exc}")
 

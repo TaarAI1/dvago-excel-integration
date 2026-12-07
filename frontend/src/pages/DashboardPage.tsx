@@ -1,9 +1,7 @@
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import {
-  Box, Typography, Button, Select, MenuItem, FormControl,
-  InputLabel, Chip, IconButton, Tooltip, CircularProgress,
+  Box, Typography, Button, Chip, IconButton, Tooltip, CircularProgress,
 } from '@mui/material'
-import type { SelectChangeEvent } from '@mui/material'
 import PlayArrowIcon from '@mui/icons-material/PlayArrow'
 import PauseIcon from '@mui/icons-material/Pause'
 import PlayCircleOutlinedIcon from '@mui/icons-material/PlayCircleOutlined'
@@ -13,15 +11,6 @@ import apiClient from '../api/client'
 import { fmtTime } from '../utils/time'
 import StatsCards from '../components/StatsCards/StatsCards'
 import ActivityLog from '../components/ActivityLog/ActivityLog'
-
-const CRON_OPTIONS = [
-  { label: 'Every 5 min', value: '*/5 * * * *' },
-  { label: 'Every 15 min', value: '*/15 * * * *' },
-  { label: 'Every 30 min', value: '*/30 * * * *' },
-  { label: 'Every hour', value: '0 * * * *' },
-  { label: 'Every 6 hours', value: '0 */6 * * *' },
-  { label: 'Daily midnight', value: '0 0 * * *' },
-]
 
 interface ScheduleStatus {
   running: boolean
@@ -52,9 +41,6 @@ function Section({ title, children, action }: { title?: string; children: React.
 
 export default function DashboardPage() {
   const qc = useQueryClient()
-  // Empty string until we load the real value from the backend
-  const [selectedCron, setSelectedCron] = useState('')
-  const [cronReady, setCronReady] = useState(false)
 
   const { data: scheduleStatus } = useQuery<ScheduleStatus>({
     queryKey: ['scheduleStatus'],
@@ -62,18 +48,6 @@ export default function DashboardPage() {
     refetchInterval: 15000,
   })
 
-  // Initialise dropdown from server on first load only (don't override user's mid-session choice)
-  useEffect(() => {
-    if (!cronReady && scheduleStatus?.cron) {
-      setSelectedCron(scheduleStatus.cron)
-      setCronReady(true)
-    }
-  }, [scheduleStatus, cronReady])
-
-  const configureMutation = useMutation({
-    mutationFn: (cron: string) => apiClient.post('/api/schedule/configure', { cron }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['scheduleStatus'] }),
-  })
   const pauseMutation = useMutation({
     mutationFn: () => apiClient.delete('/api/schedule/pause'),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['scheduleStatus'] }),
@@ -84,10 +58,6 @@ export default function DashboardPage() {
   })
   const triggerMutation = useMutation({ mutationFn: () => apiClient.post('/api/process/trigger') })
   const salesExportMutation = useMutation({ mutationFn: () => apiClient.post('/api/sales-export/trigger') })
-
-  const handleCronChange = (e: SelectChangeEvent) => {
-    const v = e.target.value; setSelectedCron(v); configureMutation.mutate(v)
-  }
 
   const isRunning     = scheduleStatus?.running ?? false
   const nextFtpRun    = scheduleStatus?.ftp_job?.next_run
@@ -116,24 +86,7 @@ export default function DashboardPage() {
           }}
         />
 
-        <FormControl size="small" sx={{ minWidth: 160 }}>
-          <InputLabel>FTP Schedule</InputLabel>
-          <Select value={selectedCron} label="FTP Schedule" onChange={handleCronChange}
-            displayEmpty renderValue={(v) => {
-              const match = CRON_OPTIONS.find((o) => o.value === v)
-              return match ? match.label : (v || '…')
-            }}>
-            {CRON_OPTIONS.map((o) => <MenuItem key={o.value} value={o.value}>{o.label}</MenuItem>)}
-            {/* Show current value as an option if it isn't one of the presets */}
-            {selectedCron && !CRON_OPTIONS.some((o) => o.value === selectedCron) && (
-              <MenuItem value={selectedCron} sx={{ fontFamily: 'monospace', fontSize: '0.8rem' }}>
-                {selectedCron}
-              </MenuItem>
-            )}
-          </Select>
-        </FormControl>
-
-        <Tooltip title={isRunning ? 'Pause' : 'Resume'}>
+        <Tooltip title={isRunning ? 'Pause Scheduler' : 'Resume Scheduler'}>
           <IconButton
             size="small"
             onClick={() => isRunning ? pauseMutation.mutate() : resumeMutation.mutate()}
