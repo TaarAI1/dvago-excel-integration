@@ -20,7 +20,7 @@ def _nlst_basenames(ftp: ftplib.FTP) -> list[str]:
 def list_csv_files(host: str, port: int, user: str, password: str, path: str) -> List[str]:
     """Connect to FTP and return list of .csv filenames in the given path."""
     with ftplib.FTP() as ftp:
-        ftp.connect(host, port, timeout=30)
+        ftp.connect(host, port, timeout=60)
         ftp.login(user, password)
         ftp.cwd(path)
         filenames = [f for f in _nlst_basenames(ftp) if f.lower().endswith(".csv")]
@@ -54,7 +54,7 @@ def list_all_files(host: str, port: int, user: str, password: str, path: str) ->
     """Return all .csv and .xlsx filenames in the given FTP path."""
     _EXTS = (".csv", ".xlsx")
     with ftplib.FTP() as ftp:
-        ftp.connect(host, port, timeout=30)
+        ftp.connect(host, port, timeout=60)
         ftp.login(user, password)
         ftp.cwd(path)
         filenames = [f for f in _nlst_basenames(ftp) if f.lower().endswith(_EXTS)]
@@ -65,7 +65,7 @@ def list_all_files(host: str, port: int, user: str, password: str, path: str) ->
 def list_excel_files(host: str, port: int, user: str, password: str, path: str) -> list[str]:
     """Return all .xlsx filenames in the given FTP path."""
     with ftplib.FTP() as ftp:
-        ftp.connect(host, port, timeout=30)
+        ftp.connect(host, port, timeout=60)
         ftp.login(user, password)
         ftp.cwd(path)
         filenames = [f for f in _nlst_basenames(ftp) if f.lower().endswith(".xlsx")]
@@ -111,7 +111,7 @@ def move_ftp_file_to_processed(
     dst_full = f"{dst_path.rstrip('/')}/{dst_filename}"
 
     with ftplib.FTP() as ftp:
-        ftp.connect(host, port, timeout=30)
+        ftp.connect(host, port, timeout=60)
         ftp.login(user, password)
         # Ensure destination directory exists
         try:
@@ -127,7 +127,7 @@ def test_ftp_connection(host: str, port: int, user: str, password: str) -> dict:
     """Test FTP connection credentials. Returns {ok: bool, error: str|None}."""
     try:
         with ftplib.FTP() as ftp:
-            ftp.connect(host, port, timeout=10)
+            ftp.connect(host, port, timeout=60)
             ftp.login(user, password)
         return {"ok": True, "error": None}
     except Exception as exc:
