@@ -299,6 +299,7 @@ async def _create_grn_doc(
     auth_session: str,
     storesid: str,
     sbssid: str,
+    note: str = "",
 ) -> tuple[Optional[str], dict, dict]:
     """
     POST /api/backoffice/receiving
@@ -314,6 +315,7 @@ async def _create_grn_doc(
             "voutype": 0,
             "vouclass": 0,
             "verified": True,
+            "note": note,
         }]
     }
     resp = await http_call_with_retry(
@@ -682,7 +684,8 @@ async def _process_store_group(
         try:
             # Step 1: Create GRN voucher
             vousid, create_payload, create_resp = await _create_grn_doc(
-                http, base_url, auth_session, storesid, sbssid or ""
+                http, base_url, auth_session, storesid, sbssid or "",
+                note=source_file.split("::")[0],
             )
             doc_data["api_create_payload"]  = {"_url": f"POST {base_url}/api/backoffice/receiving", **create_payload}
             doc_data["api_create_response"] = create_resp

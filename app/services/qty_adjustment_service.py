@@ -416,6 +416,36 @@ async def _finalize_adjustment(
 
 
 
+async def _post_adj_comment(
+    http: httpx.AsyncClient,
+    base_url: str,
+    auth_session: str,
+    adj_sid: str,
+    comment: str,
+) -> tuple[dict, dict]:
+    """POST /api/backoffice/adjustment/{adj_sid}/adjcomment with filename as comment."""
+    payload = {
+        "data": [{
+            "originapplication": "RProPrismWeb",
+            "adjsid": adj_sid,
+            "comments": comment,
+        }]
+    }
+    resp = await http_call_with_retry(
+        http.post,
+        f"{base_url}/api/backoffice/adjustment/{adj_sid}/adjcomment",
+        params={"comments": comment},
+        json=payload,
+        headers=_rp_headers(auth_session),
+        idempotent=False,
+    )
+    try:
+        resp_json = resp.json()
+    except Exception:
+        resp_json = {"raw": resp.text}
+    return payload, resp_json
+
+
 # ── DB persistence ────────────────────────────────────────────────────────────
 
 async def _persist_adj_doc(doc_data: dict) -> None:
@@ -616,6 +646,14 @@ async def _process_store_batch(
             return doc_data
 
         doc_data["adj_sid"] = adj_sid
+
+        # ── Step 1b: Post filename as comment ────────────────────────────────
+        file_comment = source_file.split("::")[0]
+        comment_payload, comment_resp = await _post_adj_comment(
+            http, base_url, auth_session, adj_sid, file_comment
+        )
+        doc_data["api_comment_payload"]  = comment_payload
+        doc_data["api_comment_response"] = comment_resp
 
         # ── Step 2: Resolve item SIDs and compute adj values ─────────────────
         # (all items already validated in pre-flight; these are cache hits)
