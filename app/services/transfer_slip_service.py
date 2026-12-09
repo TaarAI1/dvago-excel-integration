@@ -1,32 +1,28 @@
 """
 Transfer Slip import service.
 
-Processing pipeline (per note-group):
-  1. Parse CSV — extract Out Store Name, In Store Name, upc, note, totaltransferqty
-  2. Skip rows missing upc or note
-  3. Group rows by note field
-  4. For each note-group:
-     a. Check if note is already processed in RetailPro (Oracle):
-           SELECT sc.comments FROM rps.slip_comment sc
-           LEFT JOIN rps.slip s ON s.sid = sc.slip_sid
-           WHERE sc.comments = '{note}' AND s.status = 4
-           → if a row is returned, skip this note-group (already completed)
-     b. Resolve In Store SIDs from Oracle:
+Processing pipeline (per out-store group):
+  1. Parse CSV — extract Out Store Name, In Store Name, upc, totaltransferqty
+  2. Skip rows missing upc
+  3. Group rows by OUT_STORE_NAME field
+  4. For each out-store group:
+     a. Resolve In Store SIDs from Oracle:
            SELECT sid, sbs_sid FROM rps.store WHERE store_code = '{in_store_name}'
            → instoresid (sid), insbssid (sbs_sid)
-     c. Resolve Out Store SIDs from Oracle:
+     b. Resolve Out Store SIDs from Oracle:
            SELECT sid, sbs_sid FROM rps.store WHERE store_code = '{out_store_name}'
            → outstoresid (sid), outsbssid (sbs_sid)
-     d. POST /api/backoffice/transferslip            → slip_sid
-     e. Resolve each item SID from Oracle:
+     c. POST /api/backoffice/transferslip  (carriername = filename)  → slip_sid
+     d. Resolve each item SID from Oracle:
            SELECT sid FROM rps.invn_sbs_item WHERE upc = '{upc}'
-     f. POST /api/backoffice/transferslip/{slip_sid}/slipitem
-     g. POST /api/backoffice/slipcomment?comments={note}&slipsid={slip_sid}
-     h. GET  /api/backoffice/transferslip?filter=(sid,eq,{slip_sid})  → rowversion
-     i. PUT  /api/backoffice/transferslip/{slip_sid}  → status 4
-     j. GET  /api/backoffice/transferslip?filter=(sid,eq,{slip_sid})  → updated rowversion
-     k. PUT  /api/backoffice/transferslip/{slip_sid}  → Unverified 0, Verified 1, verifydate
+     e. POST /api/backoffice/transferslip/{slip_sid}/slipitem
+     f. POST /api/backoffice/slipcomment?comments={filename}&slipsid={slip_sid}
+     g. GET  /api/backoffice/transferslip?filter=(sid,eq,{slip_sid})  → rowversion
+     h. PUT  /api/backoffice/transferslip/{slip_sid}  → status 4
+     i. GET  /api/backoffice/transferslip?filter=(sid,eq,{slip_sid})  → updated rowversion
+     j. PUT  /api/backoffice/transferslip/{slip_sid}  → Unverified 0, Verified 1, verifydate
   5. Persist each transfer slip document to transfer_slip_docs table
+  Duplication is prevented at file level: same filename cannot be re-processed.
 """
 import asyncio
 import csv
@@ -72,7 +68,7 @@ def _is_cancelled(import_id: str) -> bool:
 def parse_transfer_slip_csv(file_bytes: bytes) -> list[dict]:
     """
     Parse CSV bytes with multi-row headers.
-    Scans lines to find the row containing 'note', 'upc', and 'totaltransferqty',
+    Scans lines to find the row containing 'upc' and 'totaltransferqty',
     then uses that as the header row and parses all subsequent non-empty rows.
     Returns list of normalised row dicts.
     """
@@ -90,13 +86,13 @@ def parse_transfer_slip_csv(file_bytes: bytes) -> list[dict]:
     header_idx: Optional[int] = None
     for i, line in enumerate(lines):
         cols_lower = [c.strip().lower() for c in line.split(",")]
-        if "note" in cols_lower and "upc" in cols_lower and "totaltransferqty" in cols_lower:
+        if "upc" in cols_lower and "totaltransferqty" in cols_lower:
             header_idx = i
             break
 
     if header_idx is None:
         raise ValueError(
-            "Could not find header row containing 'note', 'upc', and 'totaltransferqty' columns."
+            "Could not find header row containing 'upc' and 'totaltransferqty' columns."
         )
 
     csv_text = "\n".join(lines[header_idx:])
@@ -109,9 +105,8 @@ def parse_transfer_slip_csv(file_bytes: bytes) -> list[dict]:
             for k, v in row.items()
             if k
         }
-        upc  = normalised.get("UPC", "").strip()
-        note = normalised.get("NOTE", "").strip()
-        if not upc or not note:
+        upc = normalised.get("UPC", "").strip()
+        if not upc:
             continue
         rows_out.append(normalised)
 
@@ -249,6 +244,19 @@ async def _batch_load_item_info(upcs: list[str], cache: dict, oc: dict) -> None:
     for u in unknown:
         if u not in cache:
             cache[u] = (None, None)
+
+
+async def _is_transfer_slip_source_file_already_processed(base_name: str) -> bool:
+    """Return True if a transfer slip doc with this filename already exists in the DB."""
+    from app.db.postgres import get_session
+    from app.models.transfer_slip_doc import TransferSlipDoc
+    from sqlalchemy import select, func
+    async with get_session() as session:
+        result = await session.execute(
+            select(func.count()).select_from(TransferSlipDoc)
+            .where(TransferSlipDoc.source_file.like(f"{base_name}::%"))
+        )
+        return (result.scalar() or 0) > 0
 
 
 async def _batch_check_processed_notes(notes: list[str], oc: dict) -> set[str]:
@@ -574,8 +582,8 @@ async def _persist_slip_doc(doc_data: dict) -> None:
 
 # ── Note-group processor ──────────────────────────────────────────────────────
 
-async def _process_note_group(
-    note: str,
+async def _process_out_store_group(
+    out_store_code: str,
     rows: list[dict],
     source_file: str,
     base_url: str,
@@ -587,15 +595,15 @@ async def _process_note_group(
     existing_doc_id=None,
 ) -> dict:
     """
-    Process all rows for a single note group (one transfer slip document).
+    Process all rows for a single OUT_STORE_NAME group (one transfer slip document).
     Returns the doc result dict.
     """
     in_store_name  = rows[0].get("IN_STORE_NAME",  "").strip()
-    out_store_name = rows[0].get("OUT_STORE_NAME", "").strip()
+    out_store_name = out_store_code
 
     doc_data: dict = {
         "source_file":   source_file,
-        "note":          note,
+        "note":          source_file.split("::")[0],  # filename stored as note
         "in_store_name": in_store_name,
         "out_store_name": out_store_name,
         "instoresid":    None,
@@ -685,37 +693,13 @@ async def _process_note_group(
             await _persist_slip_doc(doc_data)
             return doc_data
 
-        # Duplicate guard: fresh Oracle check — catches race conditions where two imports
-        # both passed the bulk pre-load snapshot simultaneously.
-        fresh_check = await _batch_check_processed_notes([note], oc)
-        if note in fresh_check:
-            doc_data["error_count"]   = len(rows)
-            doc_data["error_message"] = (
-                f"Note '{note}' was found in RetailPro at the point of posting — "
-                "skipping to prevent duplicate transfer slip."
-            )
-            logger.warning(
-                "[TransferSlip] Fresh Oracle duplicate check blocked posting for note='%s'.", note
-            )
-            await _persist_slip_doc(doc_data)
-            return doc_data
-        # ─────────────────────────────────────────────────────────────────────────
-
         # ── Step 3: Create transfer slip document ─────────────────────────────
-        # Fresh duplicate check — last-resort guard against race conditions where two
-        # imports both passed the bulk pre-load snapshot.
-        fresh_check = await _batch_check_processed_notes([note], oc)
-        if note in fresh_check:
-            doc_data["error_message"] = f'"{note}" has already been processed (fresh Oracle check).'
-            doc_data["error_count"] = len(rows)
-            await _persist_slip_doc(doc_data)
-            return doc_data
-
+        file_comment = source_file.split("::")[0]
         slip_sid, create_payload, create_resp = await _create_transfer_slip(
             http, base_url, auth_session,
             instoresid, insbssid or "",
             outstoresid, outsbssid or "",
-            note=note,
+            note=file_comment,
         )
         doc_data["api_create_payload"]  = {"_url": f"POST {base_url}/api/backoffice/transferslip", **create_payload}
         doc_data["api_create_response"] = create_resp
@@ -771,17 +755,17 @@ async def _process_note_group(
                 item["ok"] = False
                 item["error"] = str(resp.get("errors") or resp.get("error"))
                 logger.warning(
-                    "[TransferSlip] slipitem error note='%s' upc=%s: %s",
-                    note, item.get("upc"), item["error"],
+                    "[TransferSlip] slipitem error store='%s' upc=%s: %s",
+                    out_store_code, item.get("upc"), item["error"],
                 )
             else:
                 item["ok"] = True
 
-        # ── Step 6: Post comment (note) ───────────────────────────────────────
+        # ── Step 6: Post filename as comment ─────────────────────────────────
         comment_payload, comment_resp = await _post_slip_comment(
-            http, base_url, auth_session, slip_sid, note
+            http, base_url, auth_session, slip_sid, file_comment
         )
-        doc_data["api_comment_payload"]  = {"_url": f"POST {base_url}/api/backoffice/slipcomment?comments={note}&slipsid={slip_sid}", **comment_payload}
+        doc_data["api_comment_payload"]  = {"_url": f"POST {base_url}/api/backoffice/slipcomment?comments={file_comment}&slipsid={slip_sid}", **comment_payload}
         doc_data["api_comment_response"] = comment_resp
 
         # ── Step 7: Get rowversion ────────────────────────────────────────────
@@ -838,7 +822,7 @@ async def _process_note_group(
         })
 
     except Exception as exc:
-        logger.exception("Error processing note group '%s'", note)
+        logger.exception("Error processing out_store_group '%s'", out_store_code)
         doc_data["error_message"]   = str(exc)
         doc_data["error_traceback"] = traceback.format_exc()
         doc_data["error_count"]     = len(rows)
@@ -846,11 +830,11 @@ async def _process_note_group(
     try:
         await _persist_slip_doc(doc_data)
     except Exception as db_exc:
-        logger.error("[TransferSlip] Failed to persist doc for note=%s: %s", note, db_exc)
+        logger.error("[TransferSlip] Failed to persist doc for out_store=%s: %s", out_store_code, db_exc)
 
     logger.info(
-        "[TransferSlip] note=%s slip_sid=%s items=%d posted=%d errors=%d",
-        note, doc_data.get("slip_sid"),
+        "[TransferSlip] out_store=%s slip_sid=%s items=%d posted=%d errors=%d",
+        out_store_code, doc_data.get("slip_sid"),
         doc_data["item_count"], doc_data["posted_count"], doc_data["error_count"],
     )
     return doc_data
@@ -952,7 +936,22 @@ async def process_transfer_slip_csv(
             return {
                 "ok": False,
                 "cancelled": False,
-                "error": "No data rows found (all rows missing UPC or NOTE).",
+                "error": "No data rows found (all rows missing UPC).",
+                "total_docs": 0, "posted_docs": 0, "partial_docs": 0,
+                "error_docs": 0, "total_items": 0, "posted_items": 0,
+            }
+
+        # ── File-level duplicate guard ────────────────────────────────────────
+        base_name = source_file.split("::")[0]
+        if await _is_transfer_slip_source_file_already_processed(base_name):
+            logger.warning("[TransferSlip] File '%s' already processed — rejecting re-import.", base_name)
+            return {
+                "ok": False,
+                "cancelled": False,
+                "error": (
+                    f"File '{base_name}' has already been processed. "
+                    "Re-importing the same file is not allowed."
+                ),
                 "total_docs": 0, "posted_docs": 0, "partial_docs": 0,
                 "error_docs": 0, "total_items": 0, "posted_items": 0,
             }
@@ -982,11 +981,11 @@ async def process_transfer_slip_csv(
         auth_session = await get_auth_session()
         await sit_session(base_url, auth_session)
 
-        # Group rows by note
-        note_groups: dict[str, list[dict]] = {}
+        # Group rows by OUT_STORE_NAME
+        store_groups: dict[str, list[dict]] = {}
         for row in rows:
-            note = row.get("NOTE", "").strip()
-            note_groups.setdefault(note, []).append(row)
+            out_store = row.get("OUT_STORE_NAME", "").strip()
+            store_groups.setdefault(out_store, []).append(row)
 
         store_sids_cache: dict = {}
         item_info_cache:  dict = {}
@@ -999,15 +998,12 @@ async def process_transfer_slip_csv(
             if c
         })
         all_upcs = list({row.get("UPC", "").strip() for row in rows if row.get("UPC", "").strip()})
-        all_notes = list(note_groups.keys())
 
         await _batch_load_store_sids(all_store_codes, store_sids_cache, oc)
         await _batch_load_item_info(all_upcs, item_info_cache, oc)
-        already_processed_notes = await _batch_check_processed_notes(all_notes, oc)
         logger.info(
-            "[TransferSlip] Pre-loaded %d stores, %d UPCs; %d/%d notes already processed.",
-            len(store_sids_cache), len(item_info_cache),
-            len(already_processed_notes), len(all_notes),
+            "[TransferSlip] Pre-loaded %d stores, %d UPCs across %d store groups.",
+            len(store_sids_cache), len(item_info_cache), len(store_groups),
         )
 
         async with httpx.AsyncClient(
@@ -1017,30 +1013,15 @@ async def process_transfer_slip_csv(
         ) as http:
             sem = asyncio.Semaphore(3)
 
-            async def _process_one(note: str, note_rows: list[dict]) -> Optional[dict]:
+            async def _process_one(out_store_code: str, store_rows: list[dict]) -> Optional[dict]:
                 if _is_cancelled(import_id):
                     return None
-                if note in already_processed_notes:
-                    logger.warning("[TransferSlip] Skipping duplicate note: %s", note)
-                    dup_doc: dict = {
-                        "source_file":    source_file,
-                        "note":           note,
-                        "in_store_name":  note_rows[0].get("IN_STORE_NAME", "").strip(),
-                        "out_store_name": note_rows[0].get("OUT_STORE_NAME", "").strip(),
-                        "item_count":     len(note_rows),
-                        "posted_count":   0,
-                        "error_count":    len(note_rows),
-                        "status":         "error",
-                        "error_message":  f'"{note}" has already been processed',
-                    }
-                    await _persist_slip_doc(dup_doc)
-                    return dup_doc
                 async with sem:
                     if _is_cancelled(import_id):
                         return None
-                    return await _process_note_group(
-                        note=note,
-                        rows=note_rows,
+                    return await _process_out_store_group(
+                        out_store_code=out_store_code,
+                        rows=store_rows,
                         source_file=source_file,
                         base_url=base_url,
                         auth_session=auth_session,
@@ -1050,10 +1031,10 @@ async def process_transfer_slip_csv(
                         item_info_cache=item_info_cache,
                     )
 
-            note_items = list(note_groups.items())
-            for idx, (note, note_rows) in enumerate(note_items):
+            store_items = list(store_groups.items())
+            for idx, (out_store_code, store_rows) in enumerate(store_items):
                 try:
-                    r = await _process_one(note, note_rows)
+                    r = await _process_one(out_store_code, store_rows)
                 except Exception as exc:
                     r = exc
                 if isinstance(r, Exception):
@@ -1063,8 +1044,8 @@ async def process_transfer_slip_csv(
                 else:
                     all_docs.append(r)
                 # Wait 30 s between documents to avoid overloading RetailPro
-                if idx < len(note_items) - 1 and not _is_cancelled(import_id):
-                    logger.info("[TransferSlip] Waiting 30 s before next document (%d/%d)…", idx + 1, len(note_items))
+                if idx < len(store_items) - 1 and not _is_cancelled(import_id):
+                    logger.info("[TransferSlip] Waiting 30 s before next document (%d/%d)…", idx + 1, len(store_items))
                     await asyncio.sleep(30)
 
     finally:
@@ -1156,18 +1137,9 @@ async def retry_transfer_slip_doc(doc_id: str) -> dict:
     }
 
 
-    # Duplicate check before retry — prevents re-posting an already-finalised note
-    # in cases where RetailPro succeeded but a network error left the local status as error/partial.
-    already = await _batch_check_processed_notes([doc.note or ""], oc)
-    if (doc.note or "") in already:
-        raise ValueError(
-            f"Note '{doc.note}' is already finalised in RetailPro (status=4). "
-            "Retry blocked to prevent duplicate transfer slip."
-        )
-
     async with httpx.AsyncClient(timeout=120) as http:
-        result = await _process_note_group(
-            note=doc.note or "",
+        result = await _process_out_store_group(
+            out_store_code=doc.out_store_name or "",
             rows=doc.raw_rows,
             source_file=doc.source_file or "retry",
             base_url=base_url,
