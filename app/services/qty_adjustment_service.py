@@ -530,6 +530,9 @@ async def _is_source_file_already_processed(base_name: str) -> bool:
 
 
 
+ADJ_ITEM_LIMIT = 900  # max items per adjustment document
+
+
 async def _process_store_batch(
     store_code: str,
     rows: list[dict],
@@ -544,14 +547,19 @@ async def _process_store_batch(
     item_qty_cache: dict,
     adj_reason_sid: Optional[str] = None,
     existing_doc_id=None,
-) -> dict:
-    """Process all rows for a single STORE_CODE as one adjustment document."""
+) -> list[dict]:
+    """
+    Process all rows for a single STORE_CODE.
+    If items > ADJ_ITEM_LIMIT (900), creates multiple adjustment documents.
+    Returns a list of doc result dicts (one per document/chunk).
+    """
     store_name = str(rows[0].get("STORE_NAME", "")).strip()
 
     store_sid = await _get_store_sid(store_code, store_sid_cache, oc)
     sbs_sid = await _get_sbs_sid(sbs_sid_cache, oc)
 
-    doc_data: dict = {
+    # Base error doc (used for early-exit errors)
+    err_doc: dict = {
         "source_file": source_file,
         "store_code": store_code,
         "store_name": store_name,
@@ -570,13 +578,13 @@ async def _process_store_batch(
 
     if not store_sid:
         logger.warning("No store SID found for store_code=%s — skipping %d rows", store_code, len(rows))
-        doc_data["error_message"] = f"Store SID not found in Oracle for store_code={store_code}"
-        doc_data["error_count"] = len(rows)
-        await _persist_adj_doc(doc_data)
-        return doc_data
+        err_doc["error_message"] = f"Store SID not found in Oracle for store_code={store_code}"
+        err_doc["error_count"] = len(rows)
+        await _persist_adj_doc(err_doc)
+        return [err_doc]
 
     if not sbs_sid:
-        logger.warning("[QtyAdj] No sbs SID found (sbs_no=1) for note='%s'", note)
+        logger.warning("[QtyAdj] No sbs SID found (sbs_no=1) for store_code='%s'", store_code)
 
     # ── Pre-flight: validate every item before any API call ──────────────────
     preflight_items: list[dict] = []
@@ -621,225 +629,245 @@ async def _process_store_batch(
         })
 
     if preflight_has_error:
-        doc_data["items_data"]    = preflight_items
-        doc_data["error_count"]   = len(preflight_items)
-        doc_data["error_message"] = (
+        err_doc["items_data"]    = preflight_items
+        err_doc["error_count"]   = len(preflight_items)
+        err_doc["error_message"] = (
             "One or more items in this group are not found or inactive in Oracle. "
             "Group was not processed — see item details for per-item errors."
         )
-        await _persist_adj_doc(doc_data)
-        return doc_data
+        await _persist_adj_doc(err_doc)
+        return [err_doc]
 
-    try:
-        # ── Step 1: Create adjustment document ───────────────────────────────
-        adj_sid, create_payload, create_resp = await _create_adjustment_doc(
-            http, base_url, auth_session, store_sid, sbs_sid or "",
-            adj_reason_sid=adj_reason_sid,
-        )
-        doc_data["api_create_payload"] = create_payload
-        doc_data["api_create_response"] = create_resp
+    # ── Chunk items into batches of ADJ_ITEM_LIMIT ────────────────────────────
+    chunks    = [preflight_items[i:i + ADJ_ITEM_LIMIT] for i in range(0, len(preflight_items), ADJ_ITEM_LIMIT)]
+    chunk_rows = [rows[i:i + ADJ_ITEM_LIMIT]           for i in range(0, len(rows),            ADJ_ITEM_LIMIT)]
+    file_comment = source_file.split("::")[0]
+    all_chunk_docs: list[dict] = []
 
-        if not adj_sid:
-            doc_data["error_message"] = f"No adj_sid in create response: {create_resp}"
-            doc_data["error_count"] = len(rows)
-            await _persist_adj_doc(doc_data)
-            return doc_data
+    for chunk_idx, chunk_pf in enumerate(chunks):
+        c_rows = chunk_rows[chunk_idx] if chunk_idx < len(chunk_rows) else rows
 
-        doc_data["adj_sid"] = adj_sid
+        doc_data: dict = {
+            "source_file": source_file,
+            "store_code":  store_code,
+            "store_name":  store_name,
+            "store_sid":   store_sid,
+            "sbs_sid":     sbs_sid,
+            "adj_sid":     None,
+            "item_count":  len(chunk_pf),
+            "posted_count": 0,
+            "error_count":  0,
+            "status":       "error",
+            "error_message": None,
+            "items_data":   list(chunk_pf),
+            "raw_rows":     c_rows,
+            "_existing_id": existing_doc_id if len(chunks) == 1 else None,
+        }
 
-        # ── Step 1b: Post filename as comment ────────────────────────────────
-        file_comment = source_file.split("::")[0]
-        comment_payload, comment_resp = await _post_adj_comment(
-            http, base_url, auth_session, adj_sid, file_comment
-        )
-        doc_data["api_comment_payload"]  = comment_payload
-        doc_data["api_comment_response"] = comment_resp
+        try:
+            # ── Step 1: Create adjustment document ───────────────────────────
+            adj_sid, create_payload, create_resp = await _create_adjustment_doc(
+                http, base_url, auth_session, store_sid, sbs_sid or "",
+                adj_reason_sid=adj_reason_sid,
+            )
+            doc_data["api_create_payload"]  = create_payload
+            doc_data["api_create_response"] = create_resp
 
-        # ── Step 2: Resolve item SIDs and compute adj values ─────────────────
-        # (all items already validated in pre-flight; these are cache hits)
-        items_for_api: list[dict] = []
-        items_detail: list[dict] = []
-
-        for row in rows:
-            upc = row.get("SCANUPC", "").strip()
-            try:
-                csv_delta = int(float(row.get("ADJQUANTITY", "0") or "0"))
-            except (ValueError, TypeError):
-                csv_delta = 0
-
-            from app.services.item_master_service import _normalize_upc as _nu
-            upc = _nu(upc) or upc
-            item_sid, _ = await _get_item_info(upc, item_info_cache, oc)
-
-            current_qty = 0
-            if item_sid and sbs_sid and store_sid:
-                try:
-                    current_qty = await _get_item_qty(
-                        sbs_sid, store_sid, item_sid, item_qty_cache, oc
-                    )
-                except Exception as qty_exc:
-                    logger.warning(
-                        "[QtyAdj] Oracle qty lookup failed upc=%s item_sid=%s: %s",
-                        upc, item_sid, qty_exc,
-                    )
-
-            adj_value = current_qty + csv_delta
-
-            item_detail = {
-                "upc":         upc,
-                "csv_delta":   csv_delta,
-                "current_qty": current_qty,
-                "adj_value":   adj_value,
-                "item_sid":    item_sid,
-                "ok":          False,
-                "error":       None,
-            }
-            items_detail.append(item_detail)
-            items_for_api.append({
-                "item_sid": item_sid,
-                "adj_value": adj_value,
-                "upc": upc,
-            })
-
-        doc_data["items_data"] = items_detail
-
-        # ── Step 3: Post items one by one to avoid RetailPro timeout ─────────
-        all_items_payloads: list[dict] = []
-        all_items_responses: list[dict] = []
-
-        for idx, item in enumerate(items_for_api):
-            if not item.get("item_sid"):
+            if not adj_sid:
+                doc_data["error_message"] = f"No adj_sid in create response: {create_resp}"
+                doc_data["error_count"]   = len(chunk_pf)
+                await _persist_adj_doc(doc_data)
+                all_chunk_docs.append(doc_data)
                 continue
 
-            # Attempt the POST; on timeout/network error wait 30 s and retry once
-            for attempt in range(2):
+            doc_data["adj_sid"] = adj_sid
+
+            # ── Step 1b: Post filename as comment ─────────────────────────────
+            comment_payload, comment_resp = await _post_adj_comment(
+                http, base_url, auth_session, adj_sid, file_comment
+            )
+            doc_data["api_comment_payload"]  = comment_payload
+            doc_data["api_comment_response"] = comment_resp
+
+            # ── Step 2: Compute adj values for this chunk ─────────────────────
+            items_for_api: list[dict] = []
+            items_detail:  list[dict] = []
+
+            for row in c_rows:
+                upc = row.get("SCANUPC", "").strip()
                 try:
-                    i_payload, i_resp, i_status = await _post_adj_items(
-                        http, base_url, auth_session, adj_sid, item
-                    )
-                    all_items_payloads.append(i_payload)
-                    all_items_responses.append(i_resp)
+                    csv_delta = int(float(row.get("ADJQUANTITY", "0") or "0"))
+                except (ValueError, TypeError):
+                    csv_delta = 0
 
-                    i_ok = i_status < 400
-                    if i_ok and isinstance(i_resp, dict):
-                        if i_resp.get("errors") or i_resp.get("error"):
-                            i_ok = False
+                from app.services.item_master_service import _normalize_upc as _nu
+                upc = _nu(upc) or upc
+                item_sid, _ = await _get_item_info(upc, item_info_cache, oc)
 
-                    if not i_ok:
-                        _i_err_detail = None
-                        if isinstance(i_resp, dict):
-                            _i_err_detail = i_resp.get("errors") or i_resp.get("error")
-                        items_detail[idx]["error"] = (
-                            f"POST adjitem HTTP {i_status}"
-                            + (f": {_i_err_detail}" if _i_err_detail else "")
+                current_qty = 0
+                if item_sid and sbs_sid and store_sid:
+                    try:
+                        current_qty = await _get_item_qty(
+                            sbs_sid, store_sid, item_sid, item_qty_cache, oc
                         )
+                    except Exception as qty_exc:
                         logger.warning(
-                            "[QtyAdj] POST adjitem failed store=%s adj_sid=%s upc=%s HTTP %d",
-                            store_code, adj_sid, item.get("upc"), i_status,
-                        )
-                    else:
-                        items_detail[idx]["ok"] = True
-                    break  # success or HTTP error — no retry needed
-
-                except (httpx.ReadTimeout, httpx.ConnectTimeout,
-                        httpx.ConnectError, httpx.RemoteProtocolError) as net_exc:
-                    if attempt == 0:
-                        logger.warning(
-                            "[QtyAdj] Network error on attempt 1 for upc=%s (%s) — "
-                            "waiting 30 s then retrying",
-                            item.get("upc"), net_exc,
-                        )
-                        await asyncio.sleep(30)
-                    else:
-                        items_detail[idx]["error"] = f"Network error (after retry): {net_exc}"
-                        logger.warning(
-                            "[QtyAdj] POST adjitem failed after retry store=%s upc=%s: %s",
-                            store_code, item.get("upc"), net_exc,
+                            "[QtyAdj] Oracle qty lookup failed upc=%s item_sid=%s: %s",
+                            upc, item_sid, qty_exc,
                         )
 
-                except Exception as item_exc:
-                    items_detail[idx]["error"] = f"Unexpected error posting item: {item_exc}"
+                adj_value = current_qty + csv_delta
+                items_detail.append({
+                    "upc":         upc,
+                    "csv_delta":   csv_delta,
+                    "current_qty": current_qty,
+                    "adj_value":   adj_value,
+                    "item_sid":    item_sid,
+                    "ok":          False,
+                    "error":       None,
+                })
+                items_for_api.append({"item_sid": item_sid, "adj_value": adj_value, "upc": upc})
+
+            doc_data["items_data"] = items_detail
+
+            # ── Step 3: Post items one by one ─────────────────────────────────
+            all_items_payloads:  list[dict] = []
+            all_items_responses: list[dict] = []
+
+            for idx, item in enumerate(items_for_api):
+                if not item.get("item_sid"):
+                    continue
+
+                for attempt in range(2):
+                    try:
+                        i_payload, i_resp, i_status = await _post_adj_items(
+                            http, base_url, auth_session, adj_sid, item
+                        )
+                        all_items_payloads.append(i_payload)
+                        all_items_responses.append(i_resp)
+
+                        i_ok = i_status < 400
+                        if i_ok and isinstance(i_resp, dict):
+                            if i_resp.get("errors") or i_resp.get("error"):
+                                i_ok = False
+
+                        if not i_ok:
+                            _i_err_detail = None
+                            if isinstance(i_resp, dict):
+                                _i_err_detail = i_resp.get("errors") or i_resp.get("error")
+                            items_detail[idx]["error"] = (
+                                f"POST adjitem HTTP {i_status}"
+                                + (f": {_i_err_detail}" if _i_err_detail else "")
+                            )
+                            logger.warning(
+                                "[QtyAdj] POST adjitem failed store=%s adj_sid=%s upc=%s HTTP %d",
+                                store_code, adj_sid, item.get("upc"), i_status,
+                            )
+                        else:
+                            items_detail[idx]["ok"] = True
+                        break
+
+                    except (httpx.ReadTimeout, httpx.ConnectTimeout,
+                            httpx.ConnectError, httpx.RemoteProtocolError) as net_exc:
+                        if attempt == 0:
+                            logger.warning(
+                                "[QtyAdj] Network error on attempt 1 for upc=%s — waiting 30s",
+                                item.get("upc"),
+                            )
+                            await asyncio.sleep(30)
+                        else:
+                            items_detail[idx]["error"] = f"Network error (after retry): {net_exc}"
+                            logger.warning(
+                                "[QtyAdj] POST adjitem failed after retry store=%s upc=%s: %s",
+                                store_code, item.get("upc"), net_exc,
+                            )
+
+                    except Exception as item_exc:
+                        items_detail[idx]["error"] = f"Unexpected error posting item: {item_exc}"
                         logger.warning(
                             "[QtyAdj] POST adjitem unexpected exception store=%s upc=%s: %s",
                             store_code, item.get("upc"), item_exc,
                         )
-                    break  # non-network errors are not retried
+                        break
 
-            # 2-second pause between items to avoid overwhelming RetailPro
-            await asyncio.sleep(2)
+                await asyncio.sleep(2)
 
-        doc_data["api_items_payload"] = all_items_payloads
-        doc_data["api_items_response"] = all_items_responses
+            doc_data["api_items_payload"]  = all_items_payloads
+            doc_data["api_items_response"] = all_items_responses
 
-        # ── Step 4: Get rowversion ────────────────────────────────────────────
-        rowversion, get_resp = await _get_adjustment_rowversion(
-            http, base_url, auth_session, adj_sid
-        )
-        doc_data["api_get_response"] = get_resp
-
-        if rowversion is None:
-            doc_data["error_message"] = f"Could not get rowversion from GET response: {get_resp}"
-            doc_data["error_count"] = len(rows)
-            await _persist_adj_doc(doc_data)
-            return doc_data
-
-        # ── Step 5: Finalize (status → 4) ────────────────────────────────────
-        fin_payload, fin_resp, fin_status = await _finalize_adjustment(
-            http, base_url, auth_session, adj_sid, rowversion
-        )
-        doc_data["api_finalize_payload"] = fin_payload
-        doc_data["api_finalize_response"] = fin_resp
-
-        _fin_ok = fin_status < 400
-        if _fin_ok and isinstance(fin_resp, dict):
-            _fin_errors = fin_resp.get("errors") or fin_resp.get("error")
-            if _fin_errors:
-                _fin_ok = False
-
-        if not _fin_ok:
-            _fin_err_detail = None
-            if isinstance(fin_resp, dict):
-                _fin_err_detail = fin_resp.get("errors") or fin_resp.get("error")
-            doc_data["error_message"] = (
-                f"[Step 5 failed] PUT finalize returned HTTP {fin_status}. "
-                + (f"RetailPro error: {_fin_err_detail}. " if _fin_err_detail else "")
-                + "Full response → see Step 5 Finalize Response in API trace."
+            # ── Step 4: Get rowversion ────────────────────────────────────────
+            rowversion, get_resp = await _get_adjustment_rowversion(
+                http, base_url, auth_session, adj_sid
             )
-            doc_data["error_count"] = len(rows)
-            logger.warning(
-                "[QtyAdj] Finalize PUT failed store=%s adj_sid=%s HTTP %d",
-                store_code, adj_sid, fin_status,
+            doc_data["api_get_response"] = get_resp
+
+            if rowversion is None:
+                doc_data["error_message"] = f"Could not get rowversion: {get_resp}"
+                doc_data["error_count"]   = len(chunk_pf)
+                await _persist_adj_doc(doc_data)
+                all_chunk_docs.append(doc_data)
+                continue
+
+            # ── Step 5: Finalize (status → 4) ────────────────────────────────
+            fin_payload, fin_resp, fin_status = await _finalize_adjustment(
+                http, base_url, auth_session, adj_sid, rowversion
             )
+            doc_data["api_finalize_payload"]  = fin_payload
+            doc_data["api_finalize_response"] = fin_resp
+
+            _fin_ok = fin_status < 400
+            if _fin_ok and isinstance(fin_resp, dict):
+                if fin_resp.get("errors") or fin_resp.get("error"):
+                    _fin_ok = False
+
+            if not _fin_ok:
+                _fin_err_detail = None
+                if isinstance(fin_resp, dict):
+                    _fin_err_detail = fin_resp.get("errors") or fin_resp.get("error")
+                doc_data["error_message"] = (
+                    f"[Step 5 failed] PUT finalize returned HTTP {fin_status}. "
+                    + (f"RetailPro error: {_fin_err_detail}. " if _fin_err_detail else "")
+                    + "Full response → see Step 5 Finalize Response in API trace."
+                )
+                doc_data["error_count"] = len(chunk_pf)
+                logger.warning(
+                    "[QtyAdj] Finalize failed store=%s adj_sid=%s chunk=%d/%d HTTP %d",
+                    store_code, adj_sid, chunk_idx + 1, len(chunks), fin_status,
+                )
+                await _persist_adj_doc(doc_data)
+                all_chunk_docs.append(doc_data)
+                continue
+
+            logger.info(
+                "[QtyAdj] Finalize OK store=%s adj_sid=%s chunk=%d/%d",
+                store_code, adj_sid, chunk_idx + 1, len(chunks),
+            )
+            posted = sum(1 for it in doc_data["items_data"] if it.get("ok"))
+            errors = len(doc_data["items_data"]) - posted
+            doc_data.update({
+                "posted_count": posted,
+                "error_count":  errors,
+                "status": "posted" if errors == 0 else ("partial" if posted > 0 else "error"),
+            })
+
+        except Exception as exc:
+            logger.exception("Error processing qty adj store=%s chunk=%d", store_code, chunk_idx)
+            doc_data["error_message"] = str(exc)
+            doc_data["error_count"]   = len(chunk_pf)
+
+        try:
             await _persist_adj_doc(doc_data)
-            return doc_data
+        except Exception as db_exc:
+            logger.error("[QtyAdj] Failed to persist adj doc store=%s chunk=%d: %s", store_code, chunk_idx, db_exc)
 
-        logger.info("[QtyAdj] Finalize PUT succeeded store=%s adj_sid=%s HTTP %d", store_code, adj_sid, fin_status)
+        logger.info(
+            "[QtyAdj] Store=%s chunk=%d/%d adj_sid=%s items=%d posted=%d errors=%d",
+            store_code, chunk_idx + 1, len(chunks), doc_data.get("adj_sid"),
+            doc_data["item_count"], doc_data["posted_count"], doc_data["error_count"],
+        )
+        all_chunk_docs.append(doc_data)
 
-        posted = sum(1 for it in doc_data["items_data"] if it.get("ok"))
-        errors = len(doc_data["items_data"]) - posted
-
-        doc_data.update({
-            "posted_count": posted,
-            "error_count": errors,
-            "status": "posted" if errors == 0 else ("partial" if posted > 0 else "error"),
-        })
-
-    except Exception as exc:
-        logger.exception("Error processing qty adj store=%s", store_code)
-        doc_data["error_message"] = str(exc)
-        doc_data["error_count"] = len(rows)
-
-    try:
-        await _persist_adj_doc(doc_data)
-    except Exception as db_exc:
-        logger.error("[QtyAdj] Failed to persist adj doc for store=%s: %s", store_code, db_exc)
-
-    logger.info(
-        "[QtyAdj] Store=%s adj_sid=%s items=%d posted=%d errors=%d",
-        store_code, doc_data.get("adj_sid"),
-        doc_data["item_count"], doc_data["posted_count"], doc_data["error_count"],
-    )
-    return doc_data
+    return all_chunk_docs
 
 
 # ── Main entry point ──────────────────────────────────────────────────────────
@@ -953,7 +981,7 @@ async def process_qty_adjustment_csv(
                     )
                     cancelled = True
                     break
-                doc = await _process_store_batch(
+                docs = await _process_store_batch(
                     store_code=store_code,
                     rows=store_rows,
                     source_file=source_file,
@@ -967,7 +995,7 @@ async def process_qty_adjustment_csv(
                     item_qty_cache=item_qty_cache,
                     adj_reason_sid=adj_reason_sid,
                 )
-                all_docs.append(doc)
+                all_docs.extend(docs)
     finally:
         if _active_import_id == import_id:
             _active_import_id = None
@@ -1047,7 +1075,7 @@ async def retry_qty_adj_doc(doc_id: str) -> dict:
     adj_reason_sid = (await get_setting("adj_reason_sid")) or None
 
     async with httpx.AsyncClient(timeout=120) as http:
-        result = await _process_store_batch(
+        results = await _process_store_batch(
             store_code=doc.store_code or "",
             rows=doc.raw_rows,
             source_file=doc.source_file or "retry",
@@ -1062,4 +1090,5 @@ async def retry_qty_adj_doc(doc_id: str) -> dict:
             adj_reason_sid=adj_reason_sid,
             existing_doc_id=oid,
         )
+    result = results[0] if results else {"status": "error", "error_message": "No result returned"}
     return result

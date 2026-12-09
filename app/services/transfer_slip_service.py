@@ -39,6 +39,8 @@ from app.services.http_utils import http_call_with_retry
 
 logger = logging.getLogger(__name__)
 
+SLIP_ITEM_LIMIT = 900  # max items per transfer slip document
+
 # ── In-memory cancel / cooldown state ─────────────────────────────────────────
 _active_import_id: Optional[str] = None
 _cancel_requests: set = set()
@@ -593,23 +595,29 @@ async def _process_out_store_group(
     store_sids_cache: dict,
     item_info_cache: dict,
     existing_doc_id=None,
-) -> dict:
+) -> list[dict]:
     """
-    Process all rows for a single OUT_STORE_NAME group (one transfer slip document).
-    Returns the doc result dict.
+    Process all rows for a single OUT_STORE_NAME group.
+    If items > SLIP_ITEM_LIMIT (900), creates multiple slip documents.
+    Returns a list of doc result dicts (one per document/chunk).
     """
     in_store_name  = rows[0].get("IN_STORE_NAME",  "").strip()
     out_store_name = out_store_code
+    file_comment   = source_file.split("::")[0]
 
-    doc_data: dict = {
+    # ── Resolve store SIDs (shared across all chunks) ────────────────────────
+    instoresid, insbssid   = await _get_store_sids(in_store_name,  store_sids_cache, oc)
+    outstoresid, outsbssid = await _get_store_sids(out_store_name, store_sids_cache, oc)
+
+    base_doc = {
         "source_file":   source_file,
-        "note":          source_file.split("::")[0],  # filename stored as note
+        "note":          file_comment,
         "in_store_name": in_store_name,
         "out_store_name": out_store_name,
-        "instoresid":    None,
-        "insbssid":      None,
-        "outstoresid":   None,
-        "outsbssid":     None,
+        "instoresid":    instoresid,
+        "insbssid":      insbssid,
+        "outstoresid":   outstoresid,
+        "outsbssid":     outsbssid,
         "slip_sid":      None,
         "item_count":    len(rows),
         "posted_count":  0,
@@ -621,223 +629,201 @@ async def _process_out_store_group(
         "_existing_id":  existing_doc_id,
     }
 
-    try:
-        # ── Step 1: Resolve In Store SIDs ────────────────────────────────────
-        instoresid, insbssid = await _get_store_sids(in_store_name, store_sids_cache, oc)
-        doc_data["instoresid"] = instoresid
-        doc_data["insbssid"]   = insbssid
+    if not instoresid:
+        base_doc["error_message"] = f"In Store SID not found in Oracle for store_code='{in_store_name}'"
+        base_doc["error_count"]   = len(rows)
+        await _persist_slip_doc(base_doc)
+        return [base_doc]
 
-        if not instoresid:
-            doc_data["error_message"] = (
-                f"In Store SID not found in Oracle for store_code='{in_store_name}'"
-            )
-            doc_data["error_count"] = len(rows)
-            await _persist_slip_doc(doc_data)
-            return doc_data
+    if not outstoresid:
+        base_doc["error_message"] = f"Out Store SID not found in Oracle for store_code='{out_store_name}'"
+        base_doc["error_count"]   = len(rows)
+        await _persist_slip_doc(base_doc)
+        return [base_doc]
 
-        # ── Step 2: Resolve Out Store SIDs ───────────────────────────────────
-        outstoresid, outsbssid = await _get_store_sids(out_store_name, store_sids_cache, oc)
-        doc_data["outstoresid"] = outstoresid
-        doc_data["outsbssid"]   = outsbssid
+    # ── Pre-flight: validate every item before any API call ───────────────────
+    preflight_items: list[dict] = []
+    preflight_has_error = False
 
-        if not outstoresid:
-            doc_data["error_message"] = (
-                f"Out Store SID not found in Oracle for store_code='{out_store_name}'"
-            )
-            doc_data["error_count"] = len(rows)
-            await _persist_slip_doc(doc_data)
-            return doc_data
+    for row in rows:
+        upc = row.get("UPC", "").strip()
+        try:
+            qty = int(float(row.get("TOTALTRANSFERQTY", "0") or "0"))
+        except (ValueError, TypeError):
+            qty = 0
 
-        # ── Pre-flight: validate every item before any API call ───────────────
-        preflight_items: list[dict] = []
-        preflight_has_error = False
+        try:
+            item_sid, item_active = await _get_item_info(upc, item_info_cache, oc)
+        except Exception as _exc:
+            item_sid, item_active = None, None
+            logger.warning("[TransferSlip] Oracle item lookup failed upc=%s: %s", upc, _exc)
 
-        for row in rows:
-            upc = row.get("UPC", "").strip()
-            try:
-                qty = int(float(row.get("TOTALTRANSFERQTY", "0") or "0"))
-            except (ValueError, TypeError):
-                qty = 0
+        if item_sid is None:
+            item_err = "Item not found in Oracle"
+            preflight_has_error = True
+        elif item_active == 0:
+            item_err = "Item is inactive"
+            preflight_has_error = True
+        else:
+            item_err = None
 
-            try:
-                item_sid, item_active = await _get_item_info(upc, item_info_cache, oc)
-            except Exception as _exc:
-                item_sid, item_active = None, None
-                logger.warning("[TransferSlip] Oracle item lookup failed upc=%s: %s", upc, _exc)
-
-            if item_sid is None:
-                item_err = "Item not found in Oracle"
-                preflight_has_error = True
-            elif item_active == 0:
-                item_err = "Item is inactive"
-                preflight_has_error = True
-            else:
-                item_err = None
-
-            preflight_items.append({
-                "upc":      upc,
-                "qty":      qty,
-                "item_sid": item_sid,
-                "active":   item_active,
-                "ok":       False,
-                "error":    item_err,
-            })
-
-        if preflight_has_error:
-            doc_data["items_data"]    = preflight_items
-            doc_data["error_count"]   = len(preflight_items)
-            doc_data["error_message"] = (
-                "One or more items in this group are not found or inactive in Oracle. "
-                "Group was not processed — see item details for per-item errors."
-            )
-            await _persist_slip_doc(doc_data)
-            return doc_data
-
-        # ── Step 3: Create transfer slip document ─────────────────────────────
-        file_comment = source_file.split("::")[0]
-        slip_sid, create_payload, create_resp = await _create_transfer_slip(
-            http, base_url, auth_session,
-            instoresid, insbssid or "",
-            outstoresid, outsbssid or "",
-            note=file_comment,
-        )
-        doc_data["api_create_payload"]  = {"_url": f"POST {base_url}/api/backoffice/transferslip", **create_payload}
-        doc_data["api_create_response"] = create_resp
-
-        if not slip_sid:
-            doc_data["error_message"]  = f"No slip sid in create response: {create_resp}"
-            doc_data["error_count"]    = len(rows)
-            await _persist_slip_doc(doc_data)
-            return doc_data
-
-        doc_data["slip_sid"] = slip_sid
-
-        # ── Step 4: Build items list (all already validated via pre-flight) ──────
-        # Cache hits only — no Oracle round-trips here.
-        items_for_api: list[dict] = []
-        items_detail:  list[dict] = []
-
-        for row in rows:
-            upc = row.get("UPC", "").strip()
-            try:
-                qty = int(float(row.get("TOTALTRANSFERQTY", "0") or "0"))
-            except (ValueError, TypeError):
-                qty = 0
-
-            item_sid, _ = await _get_item_info(upc, item_info_cache, oc)
-
-            items_detail.append({
-                "upc":      upc,
-                "qty":      qty,
-                "item_sid": item_sid,
-                "ok":       False,
-                "error":    None,
-            })
-            items_for_api.append({"item_sid": item_sid, "qty": qty, "upc": upc})
-
-        doc_data["items_data"] = items_detail
-
-        # ── Step 5: Post slip items one by one ───────────────────────────────
-        all_item_payloads, all_item_responses = await _post_slip_items(
-            http, base_url, auth_session, slip_sid, items_for_api
-        )
-        doc_data["api_items_payload"]  = all_item_payloads
-        doc_data["api_items_response"] = all_item_responses
-
-        # Mark each item ok/error based on its individual response
-        resp_iter = iter(all_item_responses)
-        for item in items_detail:
-            if not item.get("item_sid"):
-                item["error"] = item.get("error") or "No item SID"
-                continue
-            resp = next(resp_iter, {})
-            if isinstance(resp, dict) and (resp.get("errors") or resp.get("error")):
-                item["ok"] = False
-                item["error"] = str(resp.get("errors") or resp.get("error"))
-                logger.warning(
-                    "[TransferSlip] slipitem error store='%s' upc=%s: %s",
-                    out_store_code, item.get("upc"), item["error"],
-                )
-            else:
-                item["ok"] = True
-
-        # ── Step 6: Post filename as comment ─────────────────────────────────
-        comment_payload, comment_resp = await _post_slip_comment(
-            http, base_url, auth_session, slip_sid, file_comment
-        )
-        doc_data["api_comment_payload"]  = {"_url": f"POST {base_url}/api/backoffice/slipcomment?comments={file_comment}&slipsid={slip_sid}", **comment_payload}
-        doc_data["api_comment_response"] = comment_resp
-
-        # ── Step 7: Get rowversion ────────────────────────────────────────────
-        rowversion, get_resp = await _get_slip_rowversion(
-            http, base_url, auth_session, slip_sid
-        )
-        doc_data["api_get_response"] = {"_url": f"GET {base_url}/api/backoffice/transferslip?filter=(sid,eq,{slip_sid})", **get_resp}
-
-        if rowversion is None:
-            doc_data["error_message"] = (
-                f"Could not get rowversion from GET response: {get_resp}"
-            )
-            doc_data["error_count"] = len(rows)
-            await _persist_slip_doc(doc_data)
-            return doc_data
-
-        # ── Step 8: Finalize (status → 4) ────────────────────────────────────
-        fin_payload, fin_resp = await _finalize_slip(
-            http, base_url, auth_session, slip_sid, rowversion
-        )
-        doc_data["api_finalize_payload"]  = {"_url": f"PUT {base_url}/api/backoffice/transferslip/{slip_sid}", **fin_payload}
-        doc_data["api_finalize_response"] = fin_resp
-
-        # ── Steps 9 & 10 commented out — finalize is the last API call ────────
-        # Step 9: Re-fetch updated rowversion after finalize
-        # verify_rowversion, verify_get_resp = await _get_slip_rowversion(
-        #     http, base_url, auth_session, slip_sid
-        # )
-        # doc_data["api_verify_get_response"] = {"_url": f"GET {base_url}/api/backoffice/transferslip?filter=(sid,eq,{slip_sid})", **verify_get_resp}
-        #
-        # if verify_rowversion is None:
-        #     doc_data["error_message"] = (
-        #         f"Could not get updated rowversion for verify step: {verify_get_resp}"
-        #     )
-        #     doc_data["error_count"] = len(rows)
-        #     await _persist_slip_doc(doc_data)
-        #     return doc_data
-        #
-        # Step 10: Verify slip (Unverified=0, Verified=1)
-        # verify_payload, verify_resp = await _verify_slip(
-        #     http, base_url, auth_session, slip_sid, verify_rowversion
-        # )
-        # doc_data["api_verify_payload"]  = {"_url": f"PUT {base_url}/api/backoffice/transferslip/{slip_sid}", **verify_payload}
-        # doc_data["api_verify_response"] = verify_resp
-        # ──────────────────────────────────────────────────────────────────────
-
-        posted = sum(1 for it in doc_data["items_data"] if it.get("ok"))
-        errors = len(doc_data["items_data"]) - posted
-
-        doc_data.update({
-            "posted_count": posted,
-            "error_count":  errors,
-            "status": "posted" if errors == 0 else ("partial" if posted > 0 else "error"),
+        preflight_items.append({
+            "upc":      upc,
+            "qty":      qty,
+            "item_sid": item_sid,
+            "active":   item_active,
+            "ok":       False,
+            "error":    item_err,
         })
 
-    except Exception as exc:
-        logger.exception("Error processing out_store_group '%s'", out_store_code)
-        doc_data["error_message"]   = str(exc)
-        doc_data["error_traceback"] = traceback.format_exc()
-        doc_data["error_count"]     = len(rows)
+    if preflight_has_error:
+        base_doc["items_data"]    = preflight_items
+        base_doc["error_count"]   = len(preflight_items)
+        base_doc["error_message"] = (
+            "One or more items in this group are not found or inactive in Oracle. "
+            "Group was not processed — see item details for per-item errors."
+        )
+        await _persist_slip_doc(base_doc)
+        return [base_doc]
 
-    try:
-        await _persist_slip_doc(doc_data)
-    except Exception as db_exc:
-        logger.error("[TransferSlip] Failed to persist doc for out_store=%s: %s", out_store_code, db_exc)
+    # ── Chunk items into batches of SLIP_ITEM_LIMIT ───────────────────────────
+    chunks     = [preflight_items[i:i + SLIP_ITEM_LIMIT] for i in range(0, len(preflight_items), SLIP_ITEM_LIMIT)]
+    chunk_rows = [rows[i:i + SLIP_ITEM_LIMIT]            for i in range(0, len(rows),            SLIP_ITEM_LIMIT)]
+    all_chunk_docs: list[dict] = []
 
-    logger.info(
-        "[TransferSlip] out_store=%s slip_sid=%s items=%d posted=%d errors=%d",
-        out_store_code, doc_data.get("slip_sid"),
-        doc_data["item_count"], doc_data["posted_count"], doc_data["error_count"],
-    )
-    return doc_data
+    for chunk_idx, chunk_pf in enumerate(chunks):
+        c_rows = chunk_rows[chunk_idx] if chunk_idx < len(chunk_rows) else rows
+
+        doc_data: dict = {
+            "source_file":   source_file,
+            "note":          file_comment,
+            "in_store_name": in_store_name,
+            "out_store_name": out_store_name,
+            "instoresid":    instoresid,
+            "insbssid":      insbssid,
+            "outstoresid":   outstoresid,
+            "outsbssid":     outsbssid,
+            "slip_sid":      None,
+            "item_count":    len(chunk_pf),
+            "posted_count":  0,
+            "error_count":   0,
+            "status":        "error",
+            "error_message": None,
+            "items_data":    list(chunk_pf),
+            "raw_rows":      c_rows,
+            "_existing_id":  existing_doc_id if len(chunks) == 1 else None,
+        }
+
+        try:
+            # ── Step 3: Create transfer slip document ─────────────────────────
+            slip_sid, create_payload, create_resp = await _create_transfer_slip(
+                http, base_url, auth_session,
+                instoresid, insbssid or "",
+                outstoresid, outsbssid or "",
+                note=file_comment,
+            )
+            doc_data["api_create_payload"]  = {"_url": f"POST {base_url}/api/backoffice/transferslip", **create_payload}
+            doc_data["api_create_response"] = create_resp
+
+            if not slip_sid:
+                doc_data["error_message"] = f"No slip sid in create response: {create_resp}"
+                doc_data["error_count"]   = len(chunk_pf)
+                await _persist_slip_doc(doc_data)
+                all_chunk_docs.append(doc_data)
+                continue
+
+            doc_data["slip_sid"] = slip_sid
+
+            # ── Step 4: Build items for this chunk ────────────────────────────
+            items_for_api: list[dict] = []
+            items_detail:  list[dict] = []
+
+            for row in c_rows:
+                upc = row.get("UPC", "").strip()
+                try:
+                    qty = int(float(row.get("TOTALTRANSFERQTY", "0") or "0"))
+                except (ValueError, TypeError):
+                    qty = 0
+
+                item_sid, _ = await _get_item_info(upc, item_info_cache, oc)
+                items_detail.append({"upc": upc, "qty": qty, "item_sid": item_sid, "ok": False, "error": None})
+                items_for_api.append({"item_sid": item_sid, "qty": qty, "upc": upc})
+
+            doc_data["items_data"] = items_detail
+
+            # ── Step 5: Post slip items ───────────────────────────────────────
+            all_item_payloads, all_item_responses = await _post_slip_items(
+                http, base_url, auth_session, slip_sid, items_for_api
+            )
+            doc_data["api_items_payload"]  = all_item_payloads
+            doc_data["api_items_response"] = all_item_responses
+
+            resp_iter = iter(all_item_responses)
+            for item in items_detail:
+                if not item.get("item_sid"):
+                    item["error"] = item.get("error") or "No item SID"
+                    continue
+                resp = next(resp_iter, {})
+                if isinstance(resp, dict) and (resp.get("errors") or resp.get("error")):
+                    item["ok"] = False
+                    item["error"] = str(resp.get("errors") or resp.get("error"))
+                    logger.warning(
+                        "[TransferSlip] slipitem error store='%s' upc=%s chunk=%d: %s",
+                        out_store_code, item.get("upc"), chunk_idx + 1, item["error"],
+                    )
+                else:
+                    item["ok"] = True
+
+            # ── Step 6: Post filename as comment ──────────────────────────────
+            comment_payload, comment_resp = await _post_slip_comment(
+                http, base_url, auth_session, slip_sid, file_comment
+            )
+            doc_data["api_comment_payload"]  = {"_url": f"POST {base_url}/api/backoffice/slipcomment?comments={file_comment}&slipsid={slip_sid}", **comment_payload}
+            doc_data["api_comment_response"] = comment_resp
+
+            # ── Step 7: Get rowversion ────────────────────────────────────────
+            rowversion, get_resp = await _get_slip_rowversion(http, base_url, auth_session, slip_sid)
+            doc_data["api_get_response"] = {"_url": f"GET {base_url}/api/backoffice/transferslip?filter=(sid,eq,{slip_sid})", **get_resp}
+
+            if rowversion is None:
+                doc_data["error_message"] = f"Could not get rowversion: {get_resp}"
+                doc_data["error_count"]   = len(chunk_pf)
+                await _persist_slip_doc(doc_data)
+                all_chunk_docs.append(doc_data)
+                continue
+
+            # ── Step 8: Finalize (status → 4) ────────────────────────────────
+            fin_payload, fin_resp = await _finalize_slip(http, base_url, auth_session, slip_sid, rowversion)
+            doc_data["api_finalize_payload"]  = {"_url": f"PUT {base_url}/api/backoffice/transferslip/{slip_sid}", **fin_payload}
+            doc_data["api_finalize_response"] = fin_resp
+
+            posted = sum(1 for it in doc_data["items_data"] if it.get("ok"))
+            errors = len(doc_data["items_data"]) - posted
+            doc_data.update({
+                "posted_count": posted,
+                "error_count":  errors,
+                "status": "posted" if errors == 0 else ("partial" if posted > 0 else "error"),
+            })
+
+        except Exception as exc:
+            logger.exception("Error processing out_store_group '%s' chunk=%d", out_store_code, chunk_idx)
+            doc_data["error_message"]   = str(exc)
+            doc_data["error_traceback"] = traceback.format_exc()
+            doc_data["error_count"]     = len(chunk_pf)
+
+        try:
+            await _persist_slip_doc(doc_data)
+        except Exception as db_exc:
+            logger.error("[TransferSlip] DB persist failed out_store=%s chunk=%d: %s", out_store_code, chunk_idx, db_exc)
+
+        logger.info(
+            "[TransferSlip] out_store=%s chunk=%d/%d slip_sid=%s items=%d posted=%d errors=%d",
+            out_store_code, chunk_idx + 1, len(chunks), doc_data.get("slip_sid"),
+            doc_data["item_count"], doc_data["posted_count"], doc_data["error_count"],
+        )
+        all_chunk_docs.append(doc_data)
+
+    return all_chunk_docs
 
 
 # ── Duplicate-note guard ──────────────────────────────────────────────────────
@@ -1013,7 +999,7 @@ async def process_transfer_slip_csv(
         ) as http:
             sem = asyncio.Semaphore(3)
 
-            async def _process_one(out_store_code: str, store_rows: list[dict]) -> Optional[dict]:
+            async def _process_one(out_store_code: str, store_rows: list[dict]) -> Optional[list[dict]]:
                 if _is_cancelled(import_id):
                     return None
                 async with sem:
@@ -1042,7 +1028,7 @@ async def process_transfer_slip_csv(
                 elif r is None:
                     cancelled = True
                 else:
-                    all_docs.append(r)
+                    all_docs.extend(r)
                 # Wait 30 s between documents to avoid overloading RetailPro
                 if idx < len(store_items) - 1 and not _is_cancelled(import_id):
                     logger.info("[TransferSlip] Waiting 30 s before next document (%d/%d)…", idx + 1, len(store_items))
@@ -1138,7 +1124,7 @@ async def retry_transfer_slip_doc(doc_id: str) -> dict:
 
 
     async with httpx.AsyncClient(timeout=120) as http:
-        result = await _process_out_store_group(
+        results = await _process_out_store_group(
             out_store_code=doc.out_store_name or "",
             rows=doc.raw_rows,
             source_file=doc.source_file or "retry",
@@ -1150,6 +1136,7 @@ async def retry_transfer_slip_doc(doc_id: str) -> dict:
             item_info_cache={},
             existing_doc_id=oid,
         )
+    result = results[0] if results else {"status": "error", "error_message": "No result returned"}
 
     # Build updated retry_log
     new_log = list(old_retry_log)
